@@ -1,6 +1,7 @@
+import * as path from 'node:path';
 import type { Locator, Page } from '@playwright/test';
 import { createBdd } from 'playwright-bdd';
-import { actions, assertions, locators } from '../../src';
+import { actions, assertions, locators, tabs } from '../../src';
 import { test } from './fixtures';
 
 // The recorded-steps vocabulary: the steps `ui-codegen-to-playwright` emits for elements the package's own
@@ -34,6 +35,27 @@ function foundBy(scope: Scope, word: string, value: string): Locator {
   }
 }
 
+When('I click on {string} and switch to the new tab', async ({ uiScenario, vars }, text: string) => {
+  const link = locators.byText(uiScenario.page, vars.interpolate(text));
+  uiScenario.page = await tabs.waitForNewPage(uiScenario.page.context(), () => actions.click(link));
+});
+
+When('I download the file by clicking on {string}', async ({ uiScenario, vars }, text: string) => {
+  const link = locators.byText(uiScenario.page, vars.interpolate(text));
+  uiScenario.download = await actions.downloadAndRead(uiScenario.page, () => actions.click(link), 'test-results/downloads');
+});
+
+When('I type {string} into the page', async ({ uiScenario, vars }, text: string) => {
+  await actions.typeOnPage(uiScenario.page, vars.interpolate(text), undefined, /\{\{\s*env:/i.test(text) ? { secret: true } : {});
+});
+
+When('I fill in {string} with {string} inside the frame matching {string}', async ({ uiScenario, vars }, field: string, text: string, frameSelector: string) => {
+  const frame = actions.frame(uiScenario.page, vars.interpolate(frameSelector));
+  await actions.fill(locators.byLabel(frame, vars.interpolate(field)), vars.interpolate(text), {
+    secret: /\{\{\s*env:/i.test(text) ? true : undefined,
+  });
+});
+
 When('I click the element found by {word} {string}', async ({ uiScenario, vars }, word: string, value: string) => {
   await actions.click(foundBy(uiScenario.page, word, vars.interpolate(value)));
 });
@@ -62,6 +84,34 @@ When('I click the first element with the role {string}', async ({ uiScenario, va
   await actions.click(locators.byRole(uiScenario.page, vars.interpolate(role) as locators.AriaRole).first());
 });
 
+When('I double-click the element found by {word} {string}', async ({ uiScenario, vars }, word: string, value: string) => {
+  await actions.dblClick(foundBy(uiScenario.page, word, vars.interpolate(value)));
+});
+
+When('I hover over the element found by {word} {string}', async ({ uiScenario, vars }, word: string, value: string) => {
+  await actions.hover(foundBy(uiScenario.page, word, vars.interpolate(value)));
+});
+
+When('I check the element found by {word} {string}', async ({ uiScenario, vars }, word: string, value: string) => {
+  await actions.check(foundBy(uiScenario.page, word, vars.interpolate(value)));
+});
+
+When('I uncheck the element found by {word} {string}', async ({ uiScenario, vars }, word: string, value: string) => {
+  await actions.uncheck(foundBy(uiScenario.page, word, vars.interpolate(value)));
+});
+
+When('I clear the element found by {word} {string}', async ({ uiScenario, vars }, word: string, value: string) => {
+  await actions.clear(foundBy(uiScenario.page, word, vars.interpolate(value)));
+});
+
+When('I select the option {string} from the element found by {word} {string}', async ({ uiScenario, vars }, option: string, word: string, value: string) => {
+  await actions.selectOption(foundBy(uiScenario.page, word, vars.interpolate(value)), vars.interpolate(option));
+});
+
+When('I upload the file {string} to the element found by {word} {string}', async ({ uiScenario, vars }, file: string, word: string, value: string) => {
+  await actions.uploadFile(foundBy(uiScenario.page, word, vars.interpolate(value)), path.resolve(vars.interpolate(file)));
+});
+
 When('I select the option {string} from the field {string}', async ({ uiScenario, vars }, option: string, field: string) => {
   // a plain string, the way the recording had it: Playwright matches the option by value or by label
   await actions.selectOption(locators.byLabel(uiScenario.page, vars.interpolate(field)), vars.interpolate(option));
@@ -71,6 +121,16 @@ When('I click the {word} {string} inside the frame matching {string}', async ({ 
   const make = (locators.role as unknown as Record<string, ((scope: Scope, name?: string) => Locator) | undefined>)[role.toLowerCase()];
   if (!make) throw new Error(`"${role}" is not an ARIA role. Use one of: ${locators.ARIA_ROLES.join(', ')}`);
   await actions.click(make(actions.frame(uiScenario.page, vars.interpolate(frameSelector)), vars.interpolate(name)));
+});
+
+When('I click on {string} inside the frame matching {string}', async ({ uiScenario, vars }, text: string, frameSelector: string) => {
+  const frame = actions.frame(uiScenario.page, vars.interpolate(frameSelector));
+  await actions.click(locators.byText(frame, vars.interpolate(text)));
+});
+
+When('I click the element found by {word} {string} inside the frame matching {string}', async ({ uiScenario, vars }, word: string, value: string, frameSelector: string) => {
+  const frame = actions.frame(uiScenario.page, vars.interpolate(frameSelector));
+  await actions.click(foundBy(frame, word, vars.interpolate(value)));
 });
 
 Then('the element found by {word} {string} should be visible', async ({ uiScenario, vars }, word: string, value: string) => {

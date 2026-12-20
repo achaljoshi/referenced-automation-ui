@@ -8,44 +8,23 @@ Feature: LoginFlow
   @ui
   Scenario: LoginFlow
     Given I open the page "/"
-    # TODO(converter): actions.click() acts on a page the steps cannot switch to
-    # await actions.click(ui.usernameTextbox);
-    # TODO(converter): actions.fill() acts on a page the steps cannot switch to
-    # await actions.fill(ui.usernameTextbox, CONSTANTS.inputs.usernameTextbox);
-    # TODO(converter): actions.click() acts on a page the steps cannot switch to
-    # await actions.click(ui.passwordField);
-    # TODO(converter): actions.fill() acts on a page the steps cannot switch to
-    # await actions.fill(ui.passwordField, CONSTANTS.inputs.passwordField);
-    # TODO(converter): actions.click() acts on a page the steps cannot switch to
-    # await actions.click(ui.loginButton);
-    # TODO(converter): assertions.toBeVisible() acts on a page the steps cannot switch to
-    # await assertions.toBeVisible(ui.dashboardHeading);
-    # TODO(converter): actions.selectOption() acts on a page the steps cannot switch to
-    # await actions.selectOption(ui.countryField, CONSTANTS.inputs.countryField);
-    # TODO(converter): actions.check() acts on a page the steps cannot switch to
-    # await actions.check(ui.subscribeCheckbox);
-    # TODO(converter): actions.click() acts on a page the steps cannot switch to
-    # await actions.click(ui.loadItemsButton);
-    # TODO(converter): assertions.toHaveCount() acts on a page the steps cannot switch to
-    # await assertions.toHaveCount(ui.listitem, CONSTANTS.expected.listitemCount);
-    # TODO(converter): assertions.toContainText() acts on a page the steps cannot switch to
-    # await assertions.toContainText(ui.listitemFirst, CONSTANTS.expected.listitemFirstContainsText);
-    # TODO(converter): actions.click() acts on a page the steps cannot switch to
-    # await actions.click(ui.clickInsideFrameButton);
-    # TODO(converter): assertions.toHaveText() acts on a page the steps cannot switch to
-    # await assertions.toHaveText(ui.innerResultElement, CONSTANTS.expected.innerResultElementText);
-    # TODO(converter): actions.click() acts on a page the steps cannot switch to
-    # await actions.click(ui.openNewTabLink);
-    # TODO(converter): actions.click() acts on a page the steps cannot switch to
-    # await actions.click(ui.downloadReportLink);
-    # TODO(converter): the download has no step equivalent for the click that starts it
-    # await actions.downloadAndRead(page, async () => {
-    # TODO(converter): actions.uploadFile() acts on a page the steps cannot switch to
-    # await actions.uploadFile(ui.uploadAFileField, CONSTANTS.inputs.uploadAFileField);
-    # TODO(converter): assertions.toContainText() acts on a page the steps cannot switch to
-    # await assertions.toContainText(ui.fileNameElement, CONSTANTS.expected.fileNameElementContainsText);
+    When I click the textbox "Username"
+    When I fill in "Username" with "ada"
+    When I click the element found by label "Password"
+    When I fill in "Password" with "{{env:UI_PASSWORD}}"
+    When I click the element found by testid "login-button"
+    Then I should see the heading "Dashboard"
+    When I select the option "uk" from the field "Country"
+    When I check "Subscribe"
+    When I click the button "Load items"
+    Then I should see 3 elements with the role "listitem"
+    Then the first element with the role "listitem" contains the text "Item 1"
+    When I click the button "Click inside frame" inside the frame matching "iframe[title=\"Embedded content demo\"]"
+    Then the element "#inner-result" inside the frame matching "iframe[title=\"Embedded content demo\"]" has the text "clicked inside frame"
+    When I click the link "Open new tab"
+    When I download the file by clicking the link "Download report"
+    When I upload the file "tests/support/upload-fixture.txt" to "Upload a file"
+    Then the element found by css "#file-name" contains the text "upload-fixture.txt"
     # removed: page.waitForTimeout(500) - actions and assertions wait for themselves
-    # TODO(converter): assertions.toBeHidden() acts on a page the steps cannot switch to
-    # await assertions.toBeHidden(ui.invalidCredentialsText);
-    # TODO(converter): actions.hover() acts on a page the steps cannot switch to
-    # await actions.hover(ui.dashboardHeading);
+    Then I should not see "Invalid credentials"
+    When I hover over the heading "Dashboard"
