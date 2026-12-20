@@ -62,7 +62,7 @@ Feature: Framework behaviour: page guard and scenario banner
     Then the nested test "requested guard, problems only attached" passed
     And the nested test "requested guard, problems only attached" has the attachment "page-problems.txt"
     And the nested test "requested guard, problems fatal" failed
-    And the nested test "requested guard, problems fatal" errors match "1 problem\\(s\\) on the page:\n\\[console-error\\] page said no"
+    And the nested test "requested guard, problems fatal" errors match "1 problem\(s\) on the page:\n\[console-error\] page said no"
     And the nested test "known noise ignored" passed
     And the nested test "guard is on without being requested" failed
     And the nested test "guard is on without being requested" errors contain "page said no"

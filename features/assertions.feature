@@ -47,7 +47,7 @@ Feature: Soft assertions, eventually and download reading
     When I run the nested specs
     Then the nested test "hard stops at the first failure" failed with 1 error
     And the nested test "softly reports all of them and carries on" failed with 2 errors
-    And the nested test "softly reports all of them and carries on" errors match "Wrong 1[\\s\\S]*Wrong 2"
+    And the nested test "softly reports all of them and carries on" errors match "Wrong 1[\s\S]*Wrong 2"
     And the file for the nested environment variable "REACHED_MARKER" exists
     And the nested test "softly returns the block value and a passing block is just a passing test" passed
     And the nested test "the soft scope ends with the block: later assertions are hard again" failed
