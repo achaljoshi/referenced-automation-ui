@@ -631,7 +631,9 @@ Then('the README has the Windows first run section with the promised contents', 
     'npm run build',
     'npm run install:browsers',
     'npm test',
-    'tests/dialogs.spec.ts',
+    // BDD-only: the dialogs tests are scenarios now, selected by title in the bdd project
+    // (this needle was 'tests/dialogs.spec.ts' before the Phase 1b conversion).
+    '--project=bdd -g "dialogs"',
     '-g "',
     '--project=',
     '$env:BROWSER = "msedge"',
