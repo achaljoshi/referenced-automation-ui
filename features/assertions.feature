@@ -69,3 +69,20 @@ Feature: Soft assertions, eventually and download reading
     And I download and read the report into a fresh folder
     Then the downloaded file is named as the server named it and sits in that folder
     And the downloaded file reads as the report text, JSON and bytes
+
+  # ---- locator/page assertions, converted from tests/locatorsAndAssertions.spec.ts ----
+
+  @smoke
+  Scenario: locator-level assertions against real DOM state
+    Given the fixture page is open from its file URL
+    Then the login button carries the expected id, attribute, role and accessible name
+
+  @smoke
+  Scenario: page-level assertions against the real page
+    Given the fixture page is open from its file URL
+    Then the page title and URL assertions hold, including the negated title
+
+  @smoke
+  Scenario: a genuine failure is reported with a readable Playwright assertion error
+    Given the fixture page is open from its file URL
+    Then a genuine locator failure is reported as a readable assertion error
