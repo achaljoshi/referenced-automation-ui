@@ -150,6 +150,8 @@ security:
 #
 # The automated part of the audit (docs/governance/AUDIT.md in referenced-automation-utils): waits, skips, assertions,
 # traceability, dependencies, governance files, pipeline and documentation consistency. The report is the job's artifact.
+# --fail-on high makes the job exit non-zero on any high (or critical) finding, so the audit is a gate, not just a
+# report (allow_failure stays true until the job has run green on your GitLab - then set it to false to enforce it).
 # Set AUDIT_RUN_GATES=1 on the pipeline to also run lint, typecheck, test and security inside this job (slow).
 audit:
   stage: report
@@ -158,7 +160,7 @@ audit:
   allow_failure: true
   script:
     - npm ci
-    - npx automation-framework-audit --out audit-reports ${AUDIT_RUN_GATES:+--run}
+    - npx automation-framework-audit --out audit-reports --fail-on high ${AUDIT_RUN_GATES:+--run}
   artifacts:
     when: always
     paths:
