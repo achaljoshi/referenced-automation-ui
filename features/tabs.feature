@@ -15,3 +15,9 @@ Feature: Browser tabs
     And I close all other tabs
     Then 1 tab should be open
     And the page title is "Home"
+
+  # ---- converted from tests/tabsAndEvaluate.spec.ts (internal steps: features/steps/internal-misc.ts) ----
+
+  Scenario: openNewPage, findTab by URL or title, switchToTab
+    Given the three-page site is served for tab checks
+    Then openNewPage, findTab and switchToTab manage the tabs, and a miss names the open tabs

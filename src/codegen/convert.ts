@@ -11,9 +11,13 @@ export interface ParamRule {
 export interface ConvertOptions {
   /** Shown in the header comment: the recording this came from. */
   source: string;
-  /** Module `test` (and `expect`) come from. Default `@automation/referenced-automation-ui`; point it at your own base test to add fixtures. */
+  /**
+   * Accepted for compatibility with the old spec output; generated features use the project's existing BDD steps
+   * (see `registerUiSteps` in `src/bdd`), so this no longer changes the feature output. It still names the module
+   * the generated page object (page-objects mode) imports its locators from when `uiImport` is not given.
+   */
   testImport?: string;
-  /** Module `actions`, `assertions`, `locators` ... come from. Default `@automation/referenced-automation-ui`. */
+  /** Module the generated page object imports `locators` from. Default `@automation/referenced-automation-ui`. (Features themselves import nothing.) */
   uiImport?: string;
   /** Tag added to every test title. Default `@ui`. */
   tag?: string;
@@ -21,16 +25,23 @@ export interface ConvertOptions {
   keepHost?: boolean;
   /** Extra "this value must come from the environment" rules; passwords and tokens are always handled. */
   params?: ParamRule[];
-  /** Put every locator in a page object (`pages/<Name>Page.ts`) instead of repeating it in the test. */
+  /**
+   * Still generate the page object (`pages/<Name>Page.ts`: CONSTANTS + LOCATORS + a factory built from them) next to
+   * the feature. The feature's scenarios are the same as without it - in BDD the page-object indirection lives in the
+   * step definitions, not in the scenario text - so the page object is there for the step layer to resolve elements
+   * through, exactly as a hand-written project's steps would use it.
+   */
   pageObjects?: boolean;
   /**
-   * By default the converted test starts with two objects: CONSTANTS (the URLs visited, every value typed, every expected
-   * text / URL / count) and LOCATORS (every element, named once), and the steps only refer to them - so a changed input or
-   * a changed page is one edit at the top. With `inline` the values and locators are written where they are used (handy for
-   * a quick one-off conversion). Ignored with `pageObjects`, where the objects are at the top of the page object file.
+   * Accepted for compatibility; feature output always writes values in the scenarios (there is no CONSTANTS / LOCATORS
+   * block in Gherkin), so this no longer changes the output. It still decides how the analysis pipeline renders the
+   * intermediate framework code the feature is translated from.
    */
   inline?: boolean;
-  /** Turn every typed literal into a column of a CSV file and run one test per row. */
+  /**
+   * Turn every typed literal into a column of a Scenario Outline's Examples table (one scenario run per row) instead of
+   * writing the recorded value in the step. The recorded row is also returned as a CSV (`ConvertResult.data`), as before.
+   */
   data?: boolean;
   /** Base name for the page object, data file and test title. Default: the source file name. */
   baseName?: string;
@@ -39,7 +50,8 @@ export interface ConvertOptions {
 }
 
 export interface ConvertResult {
-  spec: string;
+  /** The generated Gherkin feature source (the converter emits BDD only - there is no spec output any more). */
+  feature: string;
   pageObject?: { fileName: string; code: string };
   data?: { fileName: string; csv: string; rows: Array<Record<string, string>> };
   warnings: string[];
@@ -1209,11 +1221,676 @@ function csvEscape(value: string): string {
   return /[",\n\r]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Feature rendering: the framework TypeScript the analysis above produces, translated line by line into Gherkin steps.
+// The vocabulary is, first, the package's own BDD steps (`registerUiSteps` in src/bdd/steps.ts); elements those steps
+// cannot name (test ids, CSS, frames, first-of-role ...) use the small recorded-steps vocabulary documented in
+// features/steps/recorded.ts of this repo. Anything with no step equivalent becomes a `# TODO(converter)` comment in
+// the scenario and is counted in the result's `todos`, exactly as the old spec output marked plain Playwright code.
+
+/** Splits `text` on `sep` at nesting depth 0, honouring quotes, template literals and (), [] and {}. */
+function splitTop(text: string, sep: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quote: string | undefined;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] as string;
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') quote = ch;
+    else if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth--;
+    else if (ch === sep && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+/** `callee(a, b)` -> the callee and its top-level arguments. The call must span the whole string. */
+function parseCall(code: string): { callee: string; args: string[] } | undefined {
+  const open = code.indexOf('(');
+  if (open === -1 || !code.endsWith(')')) return undefined;
+  const inner = code.slice(open + 1, -1);
+  return { callee: code.slice(0, open).trim(), args: inner.trim() === '' ? [] : splitTop(inner, ',').map((a) => a.trim()) };
+}
+
+/** One `name` or `name(args)` segment of a locator chain. */
+function chainSegment(part: string): { name: string; args: string[] } | undefined {
+  const match = /^([A-Za-z_$][\w$]*)(?:\((.*)\))?$/s.exec(part.trim());
+  if (!match) return undefined;
+  return { name: match[1] as string, args: match[2] === undefined ? [] : splitTop(match[2], ',').map((a) => a.trim()) };
+}
+
+const isStringCode = (code: string): boolean => /^'(?:[^'\\]|\\.)*'$/.test(code.trim()) || /^"(?:[^"\\]|\\.)*"$/.test(code.trim());
+
+function unquote(code: string): string {
+  const trimmed = code.trim();
+  const body = trimmed.slice(1, -1);
+  return body.replace(/\\(.)/g, (_m, ch: string) => (ch === 'n' ? '\n' : ch === 'r' ? '\r' : ch === 't' ? '\t' : ch));
+}
+
+/** A value as it should appear inside a Gherkin step's "..." (the step machinery unescapes \" and \\). */
+const gherkinString = (value: string): string => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r')}"`;
+
+type LocatorKind = 'role' | 'text' | 'label' | 'placeholder' | 'alt' | 'title' | 'testid' | 'css' | 'xpath';
+
+interface LocatorDesc {
+  kind: LocatorKind;
+  /** For kind 'role': the ARIA role. */
+  role?: string;
+  /** For kind 'role': the accessible name, when the locator has one. */
+  name?: string;
+  /** For the text-like kinds: the text / label / selector the locator looks up. */
+  value?: string;
+  /** Extra locator options (exact, checked, level ...) as written; steps cannot express them. */
+  opts?: string;
+  /** The page variable the locator is rooted at ('page', a popup variable, ...). */
+  scopeVar: string;
+  /** The frame selector, when the element is inside a frame. */
+  frame?: string;
+  /** The locator is looked up inside another locator (a filter's `has`, a scoped role call ...): steps cannot nest lookups. */
+  scoped?: boolean;
+  /** Chain narrowers after the locator itself: first / last / nth / filter / and / or. */
+  mods: Array<{ name: string; args: string[] }>;
+}
+
+const MOD_LINKS = new Set(['first', 'last', 'nth', 'filter', 'and', 'or']);
+const BY_KIND: Record<string, LocatorKind> = { byText: 'text', byLabel: 'label', byPlaceholder: 'placeholder', byAltText: 'alt', byTitle: 'title', byTestId: 'testid', byCss: 'css', byXpath: 'xpath' };
+/** The recorded-steps word for the kinds the package steps cannot name. */
+const FOUND_BY_WORD: Partial<Record<LocatorKind, string>> = { testid: 'testid', css: 'css', label: 'label', placeholder: 'placeholder', alt: 'alt', title: 'title', xpath: 'xpath' };
+
+class FeatureTranslator {
+  extraTodos = 0;
+  private currentPage = 'page';
+
+  constructor(private readonly c: Converter) {}
+
+  /** The chain code for a page-object / LOCATORS member name, or undefined. */
+  private memberChain(name: string): string | undefined {
+    for (const member of this.c.members.values()) if (member.name === name) return member.code;
+    return undefined;
+  }
+
+  /** What a recorded value expression becomes inside a step: a literal, an {{env:...}} placeholder, an <outline> column. */
+  value(code: string): string | undefined {
+    const trimmed = code.trim();
+    const constRef = /^CONSTANTS\.(urls|inputs|expected)\.(\w+)$/.exec(trimmed);
+    if (constRef) {
+      const entry = this.c.constants.get(constRef[1] as string)?.find((e) => e.name === constRef[2]);
+      return entry ? this.value(entry.code) : undefined;
+    }
+    const envRef = /^env\.get\('([^']+)'\)$/.exec(trimmed);
+    if (envRef) return `{{env:${envRef[1] as string}}}`;
+    const cellRef = /^cell\(row, '([^']+)'\)$/.exec(trimmed);
+    if (cellRef) return `<${cellRef[1] as string}>`;
+    if (isStringCode(trimmed)) return unquote(trimmed);
+    if (/^-?\d+(\.\d+)?$/.test(trimmed) || trimmed === 'true' || trimmed === 'false') return trimmed;
+    if (trimmed.startsWith('`') && trimmed.endsWith('`')) {
+      const body = trimmed.slice(1, -1).replace(/\$\{env\.get\('([^']+)'\)\}/g, '{{env:$1}}');
+      if (body.includes('${')) return undefined;
+      return body.replace(/\\`/g, '`').replace(/\\\$\{/g, '${');
+    }
+    return undefined;
+  }
+
+  /** A regex or string expected-URL becomes the text of `the URL contains "..."`, when it is a plain literal pattern. */
+  private urlContainsText(code: string): string | undefined {
+    let trimmed = code.trim();
+    const constRef = /^CONSTANTS\.(urls|inputs|expected)\.(\w+)$/.exec(trimmed);
+    if (constRef) {
+      const entry = this.c.constants.get(constRef[1] as string)?.find((e) => e.name === constRef[2]);
+      if (!entry) return undefined;
+      trimmed = entry.code.trim();
+    }
+    if (trimmed.startsWith('`')) {
+      // a template (a URL with a credential read from the environment): the step interpolates {{env:...}} itself
+      const templated = this.value(trimmed);
+      if (templated === undefined) return undefined;
+      return templated.replace(/^https?:\/\/[^/?#]+/i, '') || '/';
+    }
+    if (isStringCode(trimmed)) {
+      const literal = unquote(trimmed);
+      // a glob ('**/done') is matched by the step as a plain substring: drop the glob markers, keep the path part
+      return literal.includes('*') ? literal.replace(/\*+/g, '') || undefined : literal;
+    }
+    if (trimmed.startsWith('/')) {
+      const last = trimmed.lastIndexOf('/');
+      if (last > 0) {
+        const body = trimmed.slice(1, last).replace(/\\\//g, '/').replace(/^\^/, '').replace(/\$$/, '');
+        return /[\\^$.*+?()[\]{}|]/.test(body) ? undefined : body;
+      }
+    }
+    return undefined;
+  }
+
+  /** The frame / page a locator's scope expression is rooted at; `scoped` when the scope is itself a locator (a nested lookup). */
+  private describeScope(scopeCode: string): { scopeVar: string; frame?: string; scoped?: boolean } {
+    const trimmed = scopeCode.trim();
+    if (/^[A-Za-z_$][\w$]*$/.test(trimmed)) return { scopeVar: trimmed };
+    if (trimmed.endsWith('.contentFrame()')) {
+      const inner = this.describe(trimmed.slice(0, -'.contentFrame()'.length));
+      if (inner) return { scopeVar: inner.scopeVar, frame: inner.frame ?? inner.value ?? inner.name ?? '' };
+    }
+    const asChain = this.describe(trimmed);
+    if (asChain?.frame) return { scopeVar: asChain.scopeVar, frame: asChain.frame };
+    if (asChain) return { scopeVar: asChain.scopeVar, scoped: true };
+    const root = splitTop(trimmed, '.')[0]?.trim() ?? 'page';
+    return { scopeVar: root };
+  }
+
+  /** A locator chain (framework rendering) as a description the step mapping can work with. */
+  describe(code: string): LocatorDesc | undefined {
+    const parts = splitTop(code.trim(), '.').map((p) => p.trim());
+    // page-object members and LOCATORS references resolve to the chain they were built from
+    if (parts[0] === 'ui' && parts.length === 2 && parts[1]) {
+      const chain = this.memberChain(parts[1]);
+      const desc = chain ? this.describe(chain) : undefined;
+      if (desc) desc.scopeVar = 'page'; // the page object is built from the test's page
+      return desc;
+    }
+    if (parts[0] === 'LOCATORS' && parts.length === 2 && parts[1]) {
+      const call = chainSegment(parts[1]);
+      const chain = call ? this.memberChain(call.name) : undefined;
+      if (!chain || !call) return undefined;
+      const desc = this.describe(chain);
+      if (!desc) return undefined;
+      desc.scopeVar = (call.args[0] ?? 'page').trim();
+      return desc;
+    }
+    const mods: LocatorDesc['mods'] = [];
+    while (parts.length > 1) {
+      const last = chainSegment(parts[parts.length - 1] as string);
+      if (!last || !MOD_LINKS.has(last.name) || parts.length <= 2) break;
+      mods.unshift({ name: last.name, args: last.args });
+      parts.pop();
+    }
+    // role.<role>(scope, name?, opts?) / locators.byX(scope, value, opts?)
+    if ((parts[0] === 'role' || parts[0] === 'locators') && parts.length === 2) {
+      const call = chainSegment(parts[1] as string);
+      if (!call || call.args.length === 0) return undefined;
+      const scope = this.describeScope(call.args[0] as string);
+      if (parts[0] === 'role') {
+        const name = call.args[1] !== undefined && call.args[1] !== 'undefined' ? this.value(call.args[1]) : undefined;
+        if (call.args[1] !== undefined && call.args[1] !== 'undefined' && name === undefined) return undefined;
+        return { kind: 'role', role: call.name, name, opts: call.args[2], scopeVar: scope.scopeVar, frame: scope.frame, scoped: scope.scoped, mods };
+      }
+      if (call.name === 'byRole') {
+        const role = call.args[1] !== undefined ? this.value(call.args[1]) : undefined;
+        if (role === undefined) return undefined;
+        let name: string | undefined;
+        const opts = call.args[2];
+        if (opts && /name\s*:/.test(opts)) {
+          const nameArg = /name\s*:\s*('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")/.exec(opts)?.[1];
+          name = nameArg ? unquote(nameArg) : undefined;
+        }
+        return { kind: 'role', role, name, opts, scopeVar: scope.scopeVar, frame: scope.frame, mods };
+      }
+      const kind = BY_KIND[call.name];
+      const value = call.args[1] !== undefined ? this.value(call.args[1]) : undefined;
+      if (!kind || value === undefined) return undefined;
+      return { kind, value, opts: call.args[2], scopeVar: scope.scopeVar, frame: scope.frame, scoped: scope.scoped, mods };
+    }
+    // a chain rooted at a page variable: page.getByRole(...), page.locator(...), page.frameLocator(...).getByText(...)
+    const root = parts[0] as string;
+    if (/^[A-Za-z_$][\w$]*$/.test(root) && parts.length >= 2) {
+      const links = parts.slice(1).map((p) => chainSegment(p));
+      if (links.some((l) => !l)) return undefined;
+      const segs = links as Array<{ name: string; args: string[] }>;
+      let frame: string | undefined;
+      let i = 0;
+      if (segs[0]?.name === 'frameLocator') {
+        frame = segs[0].args[0] !== undefined ? this.value(segs[0].args[0]) : undefined;
+        i = 1;
+      } else if (segs[0] && segs[1]?.name === 'contentFrame') {
+        frame = segs[0].args[0] !== undefined ? this.value(segs[0].args[0]) : undefined;
+        i = 2;
+      }
+      const link = segs[i];
+      if (!link) return frame !== undefined ? { kind: 'css', value: '', scopeVar: root, frame, mods } : undefined;
+      const rest = segs.slice(i + 1).map((s) => ({ name: s.name, args: s.args }));
+      const allMods = [...rest, ...mods];
+      if (link.name === 'getByRole') {
+        const role = link.args[0] !== undefined ? this.value(link.args[0]) : undefined;
+        if (role === undefined) return undefined;
+        let name: string | undefined;
+        const opts = link.args[1];
+        if (opts && /name\s*:/.test(opts)) {
+          const nameArg = /name\s*:\s*('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")/.exec(opts)?.[1];
+          name = nameArg ? unquote(nameArg) : undefined;
+        }
+        return { kind: 'role', role, name, opts, scopeVar: root, frame, mods: allMods };
+      }
+      const kind = BY_KIND[link.name.replace('getBy', 'by')] ?? (link.name === 'locator' ? (link.args[0] && /^(xpath=|\/\/|\(\/\/)/.test(this.value(link.args[0]) ?? '') ? 'xpath' : 'css') : undefined);
+      const value = link.args[0] !== undefined ? this.value(link.args[0]) : undefined;
+      if (!kind || value === undefined) return undefined;
+      return { kind, value: kind === 'xpath' ? value.replace(/^(xpath|css)=/, '') : value, opts: link.args[1], scopeVar: root, frame, mods: allMods };
+    }
+    return undefined;
+  }
+
+  private todo(lines: string[], why: string, original?: string): void {
+    this.extraTodos++;
+    this.c.warnings.push(`kept as a TODO comment in the feature: ${why}`);
+    lines.push(`# TODO(converter): ${why}`);
+    if (original) lines.push(`# ${original}`);
+  }
+
+  /** Emits the tab switch a step needs when it acts on another page than the current one; false when it cannot be said. */
+  private ensurePage(lines: string[], scopeVar: string): boolean {
+    if (scopeVar === this.currentPage) return true;
+    if (scopeVar === 'page') {
+      lines.push('When I switch back to the first tab');
+      this.currentPage = 'page';
+      return true;
+    }
+    return false;
+  }
+
+  // ---- locator actions ----
+
+  private clickStep(desc: LocatorDesc): string | undefined {
+    if (desc.scoped) return undefined;
+    if (desc.frame) {
+      if (desc.kind === 'role' && desc.name !== undefined) return `When I click the ${desc.role} ${gherkinString(desc.name)} inside the frame matching ${gherkinString(desc.frame)}`;
+      if (desc.kind === 'text') return `When I click on ${gherkinString(desc.value as string)} inside the frame matching ${gherkinString(desc.frame)}`;
+      const word = FOUND_BY_WORD[desc.kind];
+      return word && desc.value !== undefined ? `When I click the element found by ${word} ${gherkinString(desc.value)} inside the frame matching ${gherkinString(desc.frame)}` : undefined;
+    }
+    if (desc.mods.length > 0) {
+      if (desc.mods.length === 1 && desc.mods[0]?.name === 'first' && desc.kind === 'role') return `When I click the first element with the role ${gherkinString(desc.role as string)}`;
+      return undefined;
+    }
+    if (desc.opts) return undefined;
+    switch (desc.kind) {
+      case 'role':
+        return desc.name !== undefined ? `When I click the ${desc.role} ${gherkinString(desc.name)}` : `When I click an element with the role ${gherkinString(desc.role as string)}`;
+      case 'text':
+        return `When I click on ${gherkinString(desc.value as string)}`;
+      default: {
+        const word = FOUND_BY_WORD[desc.kind];
+        return word ? `When I click the element found by ${word} ${gherkinString(desc.value as string)}` : undefined;
+      }
+    }
+  }
+
+  private actionStep(lines: string[], fn: string, args: string[]): void {
+    const target = args[0] as string;
+    const desc = this.describe(target);
+    if (!desc) return this.todo(lines, `actions.${fn}() on an element the steps cannot name`, `await actions.${fn}(${args.join(', ')});`);
+    if (desc.scoped) return this.todo(lines, `actions.${fn}() on an element looked up inside another element has no step equivalent`, `await actions.${fn}(${args.join(', ')});`);
+    if (!this.ensurePage(lines, desc.scopeVar)) return this.todo(lines, `actions.${fn}() acts on a page the steps cannot switch to`, `await actions.${fn}(${args.join(', ')});`);
+    const value = args[1] !== undefined ? this.value(args[1]) : undefined;
+    const step = ((): string | undefined => {
+      switch (fn) {
+        case 'click':
+          return args.length === 1 ? this.clickStep(desc) : undefined;
+        case 'rightClick': {
+          if (desc.frame || desc.mods.length > 0) return undefined;
+          if (desc.kind === 'role' && desc.name !== undefined) return `When I right-click the ${desc.role} ${gherkinString(desc.name)}`;
+          const word = FOUND_BY_WORD[desc.kind];
+          return word && desc.value !== undefined ? `When I right-click the element found by ${word} ${gherkinString(desc.value)}` : undefined;
+        }
+        case 'dblClick': {
+          if (desc.frame) return undefined;
+          if (desc.kind === 'role' && desc.name !== undefined) return `When I double-click the ${desc.role} ${gherkinString(desc.name)}`;
+          const word = FOUND_BY_WORD[desc.kind];
+          return word && desc.value !== undefined ? `When I double-click the element found by ${word} ${gherkinString(desc.value)}` : undefined;
+        }
+        case 'hover': {
+          if (desc.frame) return undefined;
+          if (desc.kind === 'role' && desc.name !== undefined) return `When I hover over the ${desc.role} ${gherkinString(desc.name)}`;
+          const word = FOUND_BY_WORD[desc.kind];
+          return word && desc.value !== undefined ? `When I hover over the element found by ${word} ${gherkinString(desc.value)}` : undefined;
+        }
+        case 'fill':
+        case 'type': {
+          if (value === undefined) return undefined;
+          if (desc.frame) return desc.kind === 'label' ? `When I fill in ${gherkinString(desc.value as string)} with ${gherkinString(value)} inside the frame matching ${gherkinString(desc.frame)}` : undefined;
+          if (desc.kind === 'label') return `When I fill in ${gherkinString(desc.value as string)} with ${gherkinString(value)}`;
+          if (desc.kind === 'role' && desc.role === 'textbox' && desc.name !== undefined) return `When I fill in ${gherkinString(desc.name)} with ${gherkinString(value)}`;
+          if (desc.kind === 'placeholder') return `When I fill in the placeholder ${gherkinString(desc.value as string)} with ${gherkinString(value)}`;
+          const word = FOUND_BY_WORD[desc.kind];
+          return word && desc.value !== undefined ? `When I fill in the element found by ${word} ${gherkinString(desc.value)} with ${gherkinString(value)}` : undefined;
+        }
+        case 'check':
+        case 'uncheck': {
+          if (desc.frame) return undefined;
+          const labelText = desc.kind === 'label' ? desc.value : desc.kind === 'role' && desc.role === 'checkbox' ? desc.name : undefined;
+          if (labelText !== undefined) return `When I ${fn} ${gherkinString(labelText)}`;
+          const word = FOUND_BY_WORD[desc.kind];
+          return word && desc.value !== undefined ? `When I ${fn} the element found by ${word} ${gherkinString(desc.value)}` : undefined;
+        }
+        case 'setChecked': {
+          if (desc.frame || (args[1] !== 'true' && args[1] !== 'false')) return undefined;
+          const verb = args[1] === 'true' ? 'check' : 'uncheck';
+          const labelText = desc.kind === 'label' ? desc.value : desc.kind === 'role' && desc.role === 'checkbox' ? desc.name : undefined;
+          if (labelText !== undefined) return `When I ${verb} ${gherkinString(labelText)}`;
+          const word = FOUND_BY_WORD[desc.kind];
+          return word && desc.value !== undefined ? `When I ${verb} the element found by ${word} ${gherkinString(desc.value)}` : undefined;
+        }
+        case 'selectOption': {
+          if (desc.frame || args[1] === undefined) return undefined;
+          const labelArg = /label\s*:\s*('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")/.exec(args[1])?.[1];
+          const option = labelArg ? unquote(labelArg) : value;
+          if (option === undefined) return undefined;
+          if (desc.kind === 'label') return labelArg ? `When I select ${gherkinString(option)} from ${gherkinString(desc.value as string)}` : `When I select the option ${gherkinString(option)} from the field ${gherkinString(desc.value as string)}`;
+          const word = FOUND_BY_WORD[desc.kind];
+          return word && desc.value !== undefined ? `When I select the option ${gherkinString(option)} from the element found by ${word} ${gherkinString(desc.value)}` : undefined;
+        }
+        case 'clear': {
+          if (desc.frame) return undefined;
+          if (desc.kind === 'label') return `When I clear ${gherkinString(desc.value as string)}`;
+          const word = FOUND_BY_WORD[desc.kind];
+          return word && desc.value !== undefined ? `When I clear the element found by ${word} ${gherkinString(desc.value)}` : undefined;
+        }
+        case 'uploadFile': {
+          if (desc.frame || value === undefined) return undefined;
+          if (desc.kind === 'label') return `When I upload the file ${gherkinString(value)} to ${gherkinString(desc.value as string)}`;
+          const word = FOUND_BY_WORD[desc.kind];
+          return word && desc.value !== undefined ? `When I upload the file ${gherkinString(value)} to the element found by ${word} ${gherkinString(desc.value)}` : undefined;
+        }
+        case 'dragAndDrop': {
+          const dest = args[1] !== undefined ? this.describe(args[1]) : undefined;
+          return desc.kind === 'text' && dest?.kind === 'text' ? `When I drag ${gherkinString(desc.value as string)} onto ${gherkinString(dest.value as string)}` : undefined;
+        }
+        default:
+          return undefined;
+      }
+    })();
+    if (step) lines.push(step);
+    else this.todo(lines, `actions.${fn}() has no step equivalent for this element`, `await actions.${fn}(${args.join(', ')});`);
+  }
+
+  // ---- assertions ----
+
+  private assertionStep(lines: string[], fn: string, negated: boolean, args: string[]): void {
+    const target = (args[0] as string).trim();
+    const original = `await assertions.${negated ? 'not.' : ''}${fn}(${args.join(', ')});`;
+    if (target === 'page' || /^[A-Za-z_$][\w$]*$/.test(target)) {
+      if (target !== 'page' && !this.ensurePage(lines, target)) return this.todo(lines, `assertions.${fn}() on a page the steps cannot switch to`, original);
+      const value = args[1] !== undefined ? this.value(args[1]) : undefined;
+      if (fn === 'toHaveURL' && !negated) {
+        const text = args[1] !== undefined ? this.urlContainsText(args[1]) : undefined;
+        // the step matches a part of the URL, where the recording matched the whole URL or a pattern: the closest step there is
+        if (text !== undefined) return void lines.push(`Then the URL contains ${gherkinString(text)}`);
+      }
+      if (fn === 'toHaveTitle' && !negated && value !== undefined) return void lines.push(`Then the page title is ${gherkinString(value)}`);
+      if (fn === 'toHaveScreenshot' && !negated && value !== undefined) return void lines.push(`Then the page matches the screenshot ${gherkinString(value)}`);
+      return this.todo(lines, `assertions.${fn}() on the page has no step equivalent`, original);
+    }
+    const desc = this.describe(target);
+    if (!desc) return this.todo(lines, `assertions.${fn}() on an element the steps cannot name`, original);
+    if (desc.scoped) return this.todo(lines, `assertions.${fn}() on an element looked up inside another element has no step equivalent`, original);
+    if (!this.ensurePage(lines, desc.scopeVar)) return this.todo(lines, `assertions.${fn}() acts on a page the steps cannot switch to`, original);
+    const value = args[1] !== undefined ? this.value(args[1]) : undefined;
+    const visible = (want: boolean): string | undefined => {
+      if (desc.frame || desc.mods.length > 0) return undefined;
+      if (desc.kind === 'role' && desc.name !== undefined) return want ? `Then I should see the ${desc.role} ${gherkinString(desc.name)}` : `Then I should not see the ${desc.role} ${gherkinString(desc.name)}`;
+      if (desc.kind === 'text') return want ? `Then I should see ${gherkinString(desc.value as string)}` : `Then I should not see ${gherkinString(desc.value as string)}`;
+      const word = FOUND_BY_WORD[desc.kind];
+      return word && desc.value !== undefined ? `Then the element found by ${word} ${gherkinString(desc.value)} should ${want ? '' : 'not '}be visible` : undefined;
+    };
+    const step = ((): string | undefined => {
+      switch (fn) {
+        case 'toBeVisible':
+          return negated ? visible(false) : visible(true);
+        case 'toBeHidden':
+          return negated ? visible(true) : visible(false);
+        case 'toHaveText':
+        case 'toContainText': {
+          if (value === undefined) return undefined;
+          const verb = fn === 'toHaveText' ? 'has the text' : 'contains the text';
+          if (desc.frame) {
+            return desc.kind === 'css' ? `Then the element ${gherkinString(desc.value as string)} inside the frame matching ${gherkinString(desc.frame)} ${verb} ${gherkinString(value)}` : undefined;
+          }
+          if (desc.mods.length === 1 && desc.mods[0]?.name === 'first' && desc.kind === 'role') return `Then the first element with the role ${gherkinString(desc.role as string)} ${verb} ${gherkinString(value)}`;
+          if (desc.mods.length > 0) return undefined;
+          if (desc.kind === 'role' && desc.name !== undefined) return `Then the ${desc.role} ${gherkinString(desc.name)} ${verb} ${gherkinString(value)}`;
+          const word = FOUND_BY_WORD[desc.kind];
+          return word && desc.value !== undefined ? `Then the element found by ${word} ${gherkinString(desc.value)} ${verb} ${gherkinString(value)}` : undefined;
+        }
+        case 'toHaveCount': {
+          if (negated || desc.frame || desc.mods.length > 0 || desc.kind !== 'role' || desc.name !== undefined) return undefined;
+          const count = args[1] !== undefined ? this.value(args[1]) : undefined;
+          return count !== undefined && /^\d+$/.test(count) ? `Then I should see ${count} elements with the role ${gherkinString(desc.role as string)}` : undefined;
+        }
+        case 'toHaveValue': {
+          if (negated || value === undefined || desc.frame) return undefined;
+          const field = desc.kind === 'label' ? desc.value : desc.kind === 'role' && desc.role === 'textbox' ? desc.name : undefined;
+          return field !== undefined ? `Then the field ${gherkinString(field)} has the value ${gherkinString(value)}` : undefined;
+        }
+        case 'toBeEnabled':
+        case 'toBeDisabled':
+        case 'toBeChecked':
+          if (negated || desc.kind !== 'role' || desc.name === undefined || desc.frame) return undefined;
+          return `Then the ${desc.role} ${gherkinString(desc.name)} is ${fn === 'toBeEnabled' ? 'enabled' : fn === 'toBeDisabled' ? 'disabled' : 'checked'}`;
+        default:
+          return undefined;
+      }
+    })();
+    // the negated toBeChecked has its own step wording
+    const finalStep = step ?? (fn === 'toBeChecked' && negated && desc.kind === 'role' && desc.name !== undefined && !desc.frame ? `Then the ${desc.role} ${gherkinString(desc.name)} is not checked` : undefined);
+    if (finalStep) {
+      lines.push(finalStep);
+      const consumed = fn === 'toHaveAttribute' || fn === 'toHaveCSS' || fn === 'toHaveJSProperty' ? 3 : ['toHaveText', 'toContainText', 'toHaveValue', 'toHaveValues', 'toHaveCount', 'toHaveURL', 'toHaveTitle', 'toHaveScreenshot', 'toMatchAriaSnapshot'].includes(fn) ? 2 : 1;
+      const extra = args.slice(consumed).filter((a) => a.startsWith('{'));
+      if (extra.length > 0) lines.push(`# (the recorded assertion options ${extra.join(', ')} are not part of the step)`);
+    } else this.todo(lines, `assertions.${negated ? 'not.' : ''}${fn}() has no step equivalent for this element`, original);
+  }
+
+  // ---- one rendered statement line ----
+
+  private callStep(lines: string[], line: string): boolean {
+    const match = /^await (actions|assertions|emulation|tabs|network)\.([\w.]+)\((.*)\);$/s.exec(line.trim());
+    if (!match) return false;
+    const ns = match[1] as string;
+    const fn = match[2] as string;
+    const args = splitTop(match[3] as string, ',').map((a) => a.trim()).filter((a) => a !== '');
+    if (ns === 'assertions') {
+      const negated = fn.startsWith('not.');
+      this.assertionStep(lines, negated ? fn.slice(4) : fn, negated, args);
+      return true;
+    }
+    if (ns === 'emulation' && fn === 'setViewport') {
+      lines.push(`Given the viewport is ${args[1]} by ${args[2]}`);
+      return true;
+    }
+    if (ns === 'tabs' && fn === 'switchToTab') {
+      const target = (args[0] as string).trim();
+      if (target === this.currentPage) lines.push('# (the recording brought that page to the front; it already is)');
+      else if (target === 'page') lines.push('When I switch back to the first tab');
+      else this.todo(lines, 'switching to that page has no step equivalent', line.trim());
+      if (target === 'page') this.currentPage = 'page';
+      return true;
+    }
+    if (ns !== 'actions') return false;
+    switch (fn) {
+      case 'goto': {
+        const url = args[1] !== undefined ? this.value(args[1]) : undefined;
+        if (url === undefined) return this.todo(lines, 'opening a page whose URL is not a literal has no step equivalent', line.trim()), true;
+        lines.push(`Given I open the page ${gherkinString(url)}`);
+        return true;
+      }
+      case 'reload':
+        lines.push('When I reload the page');
+        return true;
+      case 'goBack':
+        lines.push('When I go back in the browser');
+        return true;
+      case 'waitForLoadState':
+        lines.push(`# waitForLoadState(${args[1] ?? ''}) is not a step: the steps that follow wait for what they need`);
+        return true;
+      case 'pressOnPage': {
+        const key = args[1] !== undefined ? this.value(args[1]) : undefined;
+        if (key === undefined) return this.todo(lines, 'pressing a key that is not a literal has no step equivalent', line.trim()), true;
+        lines.push(`When I press the key ${gherkinString(key)}`);
+        return true;
+      }
+      case 'typeOnPage': {
+        const text = args[1] !== undefined ? this.value(args[1]) : undefined;
+        if (text === undefined) return this.todo(lines, 'typing text that is not a literal has no step equivalent', line.trim()), true;
+        lines.push(`When I type ${gherkinString(text)} into the page`);
+        return true;
+      }
+      default:
+        // a call whose first argument is the page itself (goForward, typeOnPage, scrollWheel, moveMouse, ...)
+        if (args[0] !== undefined && /^[A-Za-z_$][\w$]*$/.test(args[0].trim())) {
+          this.todo(lines, `actions.${fn}() on the page has no step equivalent`, line.trim());
+          return true;
+        }
+        this.actionStep(lines, fn, args);
+        return true;
+    }
+  }
+
+  /** A wrapped block (popup / download / dialog / chooser / response): its head line, body lines and closing line. */
+  private blockStep(lines: string[], head: string, body: string[], closing: string, rest: string[]): void {
+    const inner: string[] = [];
+    this.translateLines(body, inner, rest);
+    const popup = /^(?:const (\w+) = )?await (?:actions\.waitForNewTab|tabs\.waitForNewPage)\(/.exec(head);
+    if (popup) {
+      const binding = popup[1];
+      const referenced = binding !== undefined && rest.some((l) => new RegExp(`\\b${binding}\\b`).test(l));
+      if (binding && referenced) {
+        const clickIndex = inner.findIndex((l) => /^When I click (?:the \w+|on) "(?:[^"\\]|\\.)*"$/.test(l));
+        const m = clickIndex !== -1 ? /^When I click (?:the (\w+)|on) ("(?:[^"\\]|\\.)*")$/.exec(inner[clickIndex] as string) : null;
+        if (clickIndex !== -1 && m) {
+          inner[clickIndex] = m[1] ? `When I click the ${m[1]} ${m[2]} and switch to the new tab` : `When I click on ${m[2]} and switch to the new tab`;
+          this.currentPage = binding;
+        } else {
+          this.todo(inner, 'the new tab this recording uses has no step equivalent for the click that opens it', head);
+        }
+      }
+      lines.push(...inner);
+      return;
+    }
+    if (/actions\.downloadAndRead\(/.test(head)) {
+      const clickIndex = inner.findIndex((l) => /^When I click (?:the \w+|on) "(?:[^"\\]|\\.)*"$/.test(l));
+      if (clickIndex !== -1) {
+        const line = inner[clickIndex] as string;
+        inner[clickIndex] = line.startsWith('When I click on') ? line.replace(/^When I click on/, 'When I download the file by clicking on') : line.replace(/^When I click the/, 'When I download the file by clicking the');
+      } else this.todo(inner, 'the download has no step equivalent for the click that starts it', head);
+      lines.push(...inner);
+      return;
+    }
+    if (/actions\.chooseFiles\(/.test(head)) {
+      lines.push(...inner);
+      const files = /\},\s*(.+)\);$/.exec(closing)?.[1] ?? "''";
+      const fileText = this.value(files) ?? files;
+      this.todo(lines, `the file chooser opened by the steps above was answered with ${fileText} - no step answers a file chooser, so the files were not set`);
+      return;
+    }
+    if (/waitFor(Response|Request)Matching\(/.test(head)) {
+      lines.push(...inner);
+      const kind = head.includes('Response') ? 'response' : 'request';
+      const pattern = parseCall(head.replace(/^(?:const \w+ = )?await /, '').replace(/, async \(\) => \{$/, ')'))?.args[1] ?? '';
+      this.todo(lines, `the recording waited for a ${kind} matching ${pattern} around the steps above - no step waits for one, so only the steps themselves remain`);
+      return;
+    }
+    if (/dialogs\.handleDialogDuring\(/.test(head)) {
+      const answer = /\},\s*(.+)\);$/.exec(closing)?.[1] ?? "'accept'";
+      const acceptText = /\{\s*accept:\s*(.+?)\s*\}/.exec(answer)?.[1];
+      lines.push(answer === "'dismiss'" ? 'Given I dismiss all dialogs' : 'Given I accept all dialogs');
+      lines.push(...inner);
+      if (acceptText) this.todo(lines, `the prompt was answered with ${acceptText} - the accept-all step cannot type an answer, so the dialog is only accepted`);
+      return;
+    }
+    this.todo(lines, 'a wrapped block the converter does not model', head);
+    lines.push(...inner);
+  }
+
+  private static readonly BLOCK_HEAD = /^(?:const \w+ = )?\(?await (?:actions\.(?:waitForNewTab|downloadAndRead|chooseFiles|waitForResponseMatching)|tabs\.waitForNewPage|network\.waitForRequestMatching|dialogs\.handleDialogDuring)\(/;
+
+  /** Translates one test's rendered lines into steps and comments. `rest` is what follows (for popup binding checks). */
+  translateLines(input: string[], lines: string[], rest: string[] = []): void {
+    let inRaw = false;
+    for (let i = 0; i < input.length; i++) {
+      const rawLine = input[i] as string;
+      const line = rawLine.trim();
+      if (line === '') continue;
+      if (line.startsWith('// TODO(converter):')) {
+        lines.push(`#${line.slice(2)}`);
+        inRaw = true;
+        continue;
+      }
+      if (line.startsWith('//')) {
+        lines.push(`#${line.slice(2)}`);
+        continue;
+      }
+      if (/^const ui = create\w+Page\(page\);$/.test(line)) continue;
+      if (FeatureTranslator.BLOCK_HEAD.test(line) && /async \(\) => \{$/.test(line)) {
+        const body: string[] = [];
+        let closing = '';
+        for (i++; i < input.length; i++) {
+          const next = (input[i] as string).trimEnd();
+          if (next.trim().startsWith('}')) {
+            closing = next.trim();
+            break;
+          }
+          body.push(next.replace(/^ {2}/, ''));
+        }
+        this.blockStep(lines, line, body, closing, [...input.slice(i + 1), ...rest]);
+        inRaw = false;
+        continue;
+      }
+      if (/^const \w+ = await tabs\.openNewPage\(/.test(line)) {
+        this.todo(lines, 'opening a new page has no step equivalent; the steps keep using the first page', line);
+        inRaw = false;
+        continue;
+      }
+      if (this.callStep(lines, line)) {
+        inRaw = false;
+        continue;
+      }
+      // anything else is the continuation of a statement the analysis kept as plain Playwright (already counted there)
+      lines.push(`# ${line}`);
+      if (!inRaw) this.extraTodos++;
+      inRaw = true;
+    }
+  }
+
+  /** One recorded test as a Scenario (or Scenario Outline in data mode). */
+  scenario(found: { title: string; modifier?: Modifier; inner: string[] }, opts: { tag: string; data: boolean; columns: Array<{ name: string; value: string }> }): string[] {
+    this.currentPage = 'page';
+    const steps: string[] = [];
+    this.translateLines(found.inner, steps);
+    const tagText = opts.tag.startsWith('@') ? opts.tag : `@${opts.tag}`;
+    const tags = [tagText, ...(found.modifier === 'skip' || found.modifier === 'fixme' ? ['@skip'] : [])];
+    const out: string[] = [];
+    if (found.modifier === 'only') out.push('  # recorded as test.only - Gherkin has no "only": the scenario runs with the rest (forbidOnly has nothing to catch here)');
+    if (found.modifier === 'fail') out.push('  # recorded as test.fail (expected to fail) - Gherkin has no equivalent: the scenario runs as a normal one');
+    if (found.modifier === 'fixme') out.push('  # recorded as test.fixme: tagged @skip, like a skipped test');
+    out.push(`  ${tags.join(' ')}`);
+    out.push(`  ${opts.data ? 'Scenario Outline' : 'Scenario'}: ${found.title}`);
+    out.push(...steps.map((l) => `    ${l}`));
+    if (opts.data) {
+      const cell = (v: string) => v.replace(/\|/g, '\\|').replace(/\n/g, '\\n');
+      out.push('', '    Examples:');
+      out.push(`      | ${opts.columns.map((col) => col.name).join(' | ')} |`);
+      out.push(`      | ${opts.columns.map((col) => cell(col.value)).join(' | ')} |`);
+    }
+    return out;
+  }
+}
+
 /**
  * Converts what `npx playwright codegen` records (the `playwright-test` TypeScript output, or the `library` JavaScript
- * output) into a test written the way this framework is meant to be used: `actions`, `locators`, `assertions`,
- * the popup / download / dialog / file-chooser helpers - with the passwords and tokens it recognises read from the environment, fixed
- * waits removed, and anything that has no wrapper kept as marked, plain Playwright.
+ * output) into a Gherkin `.feature`: scenarios written in this framework's BDD step vocabulary (`registerUiSteps` in
+ * `src/bdd`, plus the small recorded-steps vocabulary for elements those steps cannot name - test ids, CSS, frames),
+ * with the passwords and tokens it recognises read from the environment as `{{env:...}}` placeholders, fixed waits
+ * removed, and anything that has no step equivalent kept as a marked `# TODO(converter)` comment in the scenario.
+ *
+ * The analysis is the one the old spec output used: the recording is first rendered as framework TypeScript
+ * (`actions` / `locators` / `assertions`, CONSTANTS / LOCATORS objects, popup / download / dialog helpers, secret
+ * scrubbing), and that rendering is then translated line by line into steps - so every secret rule, locator rule and
+ * wrapper the converter has applies to the feature exactly as it applied to the spec.
  */
 export function convertCodegen(text: string, options: ConvertOptions): ConvertResult {
   const sf = ts.createSourceFile('recording.ts', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
@@ -1228,103 +1905,56 @@ export function convertCodegen(text: string, options: ConvertOptions): ConvertRe
   const statements = new StatementConverter(converter);
   const tag = options.tag ?? '@ui';
 
-  const bodies: string[] = [];
+  const foundTests: Array<{ title: string; modifier?: Modifier; inner: string[] }> = [];
   const pageName = pascal(baseName) || 'Recorded';
   for (const found of tests) {
     converter.pageVars = new Set(['page']);
     converter.contextVars = new Set(['context']);
-    const fixtureNames = new Set(found.fixtures);
     const list = library ? dropLibraryScaffolding(found.statements, converter) : [...found.statements];
     const lines = statements.block(list);
-    const fixtures = new Set(['page']);
-    if (converter.usesContextFixture || fixtureNames.has('context')) fixtures.add('context');
-    for (const extra of fixtureNames) if (!['page', 'context'].includes(extra)) fixtures.add(extra);
-    const title = found.title === 'test' ? baseName : found.title;
-    const header = `${options.data ? 'for (const [index, row] of rows.entries()) {\n' : ''}`;
-    void header;
-
     const inner: string[] = [];
     if (options.pageObjects) inner.push(`const ui = create${pageName}Page(page);`);
     inner.push(...lines);
-    const titleCode = options.data ? `\`${title.replace(/[`\\$]/g, '\\$&')} #\${index + 1} ${tag}\`` : quote(`${title} ${tag}`.trim());
-    const callee = found.modifier ? `test.${found.modifier}` : 'test';
-    if (found.modifier === 'only') converter.warnings.push(`"${title}" was recorded as test.only: kept, but \`forbidOnly\` fails CI runs while it is there`);
-    const testLines = [
-      `${callee}(${titleCode}, async ({ ${[...fixtures].join(', ')} }) => {`,
-      ...inner.map((l) => (l === '' ? '' : `  ${l}`)),
-      '});',
-    ];
-    bodies.push(...(options.data ? ['for (const [index, row] of rows.entries()) {', ...testLines.map((l) => `  ${l}`), '}'] : testLines), '');
+    const title = found.title === 'test' ? baseName : found.title;
+    if (found.modifier === 'only') converter.warnings.push(`"${title}" was recorded as test.only: Gherkin has no "only", so the scenario runs with the rest`);
+    foundTests.push({ title, modifier: found.modifier, inner });
   }
-  // test.use({ ... }) / test.skip(...) at file level: scrubbed now, so the spec knows whether it needs `env`
+  // test.use({ ... }) / conditional test.skip(...) at file level: scrubbed now, so the feature knows whether it needs `env`
   const usesCode = uses.map((u) => converter.scrubbed(u));
   if (converter.origins.size > 1 && !options.keepHost) {
     converter.warnings.push(`The recording visited ${converter.origins.size} different origins (${[...converter.origins].join(', ')}); BASE_URL can only be one - use --keep-host to keep full URLs`);
   }
+  if (usesCode.length > 0) {
+    converter.warnings.push('test.use(...) / conditional test.skip(...) have no Gherkin equivalent; kept as comments at the top of the feature - apply them in the project\'s fixtures instead');
+  }
 
-  // ---- imports ----
-  const testImport = options.testImport ?? '@automation/referenced-automation-ui';
+  // ---- the feature itself ----
   const uiImport = options.uiImport ?? '@automation/referenced-automation-ui';
-  const names = [...converter.imports].sort();
-  const importLines: string[] = [];
-  if (options.data) importLines.push("import * as path from 'node:path';");
-  const specUsesEnv = converter.usesEnvInBody || (converter.usesEnv && !options.pageObjects); // with a page object, CONSTANTS (and so `env`) live in its file
-  const utilsNames = [...(specUsesEnv ? ['loadEnv'] : []), ...(options.data ? ['csvUtils'] : [])];
-  if (utilsNames.length > 0) importLines.push(`import { ${utilsNames.join(', ')} } from '@automation/referenced-automation-utils';`);
-  const testNames = ['test', ...(converter.usesExpect ? ['expect'] : [])];
-  if (testImport === uiImport) importLines.push(`import { ${[...names, ...testNames].sort().join(', ')} } from ${quote(testImport)};`);
-  else {
-    if (names.length > 0) importLines.push(`import { ${names.join(', ')} } from ${quote(uiImport)};`);
-    importLines.push(`import { ${testNames.sort().join(', ')} } from ${quote(testImport)};`);
-  }
-  if (options.pageObjects) {
-    const fromPage = [...(converter.usesConstants ? ['CONSTANTS'] : []), ...(converter.usesLocatorsObject ? ['LOCATORS'] : []), `create${pageName}Page`];
-    importLines.push(`import { ${fromPage.join(', ')} } from ${quote(options.pageImport ?? `./pages/${pageName}Page`)};`);
-  } else if (converter.members.size > 0) {
-    importLines.push("import type { Page } from '@playwright/test';");
-  }
-
-  const preamble: string[] = [];
-  if (specUsesEnv) preamble.push('const env = loadEnv();');
-  if (converter.usesRoleShorthand && !options.pageObjects) preamble.push('const { role } = locators;');
-  if (options.data) {
-    preamble.push(`const rows = csvUtils.parseCsvFile(path.join(__dirname, ${quote(`${baseName}.data.csv`)}));`);
-    preamble.push(
-      '',
-      '/** One cell of a data row; a missing column fails with its name instead of typing "undefined". */',
-      'function cell(row: Record<string, string>, column: string): string {',
-      '  const value = row[column];',
-      "  if (value === undefined) throw new Error(`The data file has no column \"${column}\"`);",
-      '  return value;',
-      '}',
-    );
-  }
-
   const origins = [...converter.origins].sort();
+  const translator = new FeatureTranslator(converter);
+  const featureTitle = baseName.replace(/[-_]+/g, ' ').replace(/^./, (ch) => ch.toUpperCase());
+  const scenarioBlocks: string[] = [];
+  for (const found of foundTests) {
+    scenarioBlocks.push(...translator.scenario(found, { tag, data: !!options.data, columns: converter.columns }), '');
+  }
+  converter.todos += translator.extraTodos;
   const header = [
-    `// Generated by ui-codegen-to-playwright from ${options.source}.`,
-    '// Edit freely - or keep the recording as the source of truth and convert it again to a new file.',
+    `# Generated by ui-codegen-to-playwright from ${options.source}.`,
+    '# Edit freely - or keep the recording as the source of truth and convert it again to a new file.',
     // What is true: values typed into fields named like a secret, and credentials the converter recognises (cookies, auth
     // headers, URL tokens, ...), are read from the environment. A secret it does not recognise is written as recorded.
-    '// Secrets the converter recognised are read from the environment (not written here); review the file for any it did not before committing.',
-    ...(converter.envVars.size > 0 ? [`// Set: ${[...converter.envVars].sort().join(', ')}`] : []),
-    ...(origins.length > 0 && !options.keepHost ? [`// Paths are relative to BASE_URL - set it to ${origins[0]} to open what was recorded.`] : []),
+    '# Secrets the converter recognised are read from the environment (not written here); review the file for any it did not before committing.',
+    ...(converter.envVars.size > 0 ? [`# Set: ${[...converter.envVars].sort().join(', ')}`] : []),
+    ...(origins.length > 0 && !options.keepHost ? [`# Paths are relative to BASE_URL - set it to ${origins[0]} to open what was recorded.`] : []),
+    ...(usesCode.length > 0 ? ['# Recording setup kept from the recording (no Gherkin equivalent - apply it in the project\'s fixtures):', ...usesCode.flatMap((u) => u.split('\n').map((l) => `# ${l}`))] : []),
   ];
-  const specCode = [
-    ...header,
-    ...importLines,
-    '',
-    ...(preamble.length > 0 ? [...preamble, ''] : []),
-    ...(options.pageObjects ? [] : [...constantsBlock(converter, false), ...locatorsBlock(converter, false)]),
-    ...(usesCode.length > 0 ? [...usesCode, ''] : []),
-    ...bodies,
-  ]
+  const featureCode = [...header, `Feature: ${featureTitle}`, '', ...scenarioBlocks]
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .replace(/\s+$/, '\n');
 
   const result: ConvertResult = {
-    spec: specCode,
+    feature: featureCode,
     warnings: converter.warnings,
     envVars: [...converter.envVars].sort(),
     origins,

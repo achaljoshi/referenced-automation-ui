@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { convertCodegen, type ParamRule } from '../codegen';
 
-const USAGE = `ui-codegen-to-playwright - turn a Playwright recording into a test written the way this framework is used
+const USAGE = `ui-codegen-to-playwright - turn a Playwright recording into a Gherkin feature written in this framework's BDD steps
 
 Record with Playwright's own tool, then convert. Inside this repo (after npm run build; note the -- before the arguments):
 
@@ -23,25 +23,36 @@ Usage:
   Understands the "playwright-test" output (test('...', async ({ page }) => ...)) and the "library" one
   ((async () => { const browser = await chromium.launch(); ... })()).
 
+  The output is a .feature file: one scenario per recorded test, written in the package's BDD step vocabulary
+  (registerUiSteps) plus the small recorded-steps vocabulary for elements those steps cannot name (test ids,
+  CSS selectors, frames). Anything with no step equivalent is kept as a # TODO(converter) comment in the
+  scenario and counted in the notes below the run.
+
 Options:
-  --out <file.ts|folder>   Where to write the spec(s). Default: tests/generated/<name>.spec.ts
-  --stdout                 Print the converted test instead of writing a file.
-  --test-import <module>   Module \`test\` comes from. Default: @automation/referenced-automation-ui.
-                           Point it at your own base test (a relative path) to add your fixtures.
-  --ui-import <module>     Module actions / assertions / locators ... come from. Default: @automation/referenced-automation-ui.
-  --tag <tag>              Tag added to each test title. Default: @ui.
+  --out <file.feature|folder>
+                           Where to write the feature(s). Default: features/<name>.feature
+  --stdout                 Print the converted feature instead of writing a file.
+  --test-import <module>   Accepted for compatibility with the old spec output; features use the project's
+                           existing BDD steps, so this no longer changes the output.
+  --ui-import <module>     Module the generated page object (with --page-objects) imports locators from.
+                           Default: @automation/referenced-automation-ui.
+  --tag <tag>              Tag added to each scenario. Default: @ui.
   --keep-host              Keep scheme and host in goto() URLs. Default: paths only, the host comes from BASE_URL.
   --param <regex>=<ENV_VAR>
                            Read the value typed into any field whose locator text matches from an environment variable
-                           instead of writing it into the test. Repeatable. Passwords, tokens, secrets, PINs and API keys
+                           instead of writing it into the feature. Repeatable. Passwords, tokens, secrets, PINs and API keys
                            are handled without this.
-  --inline                 Write locators and values where they are used. By default the test starts with a CONSTANTS object
-                           (URLs, typed values, expected values) and a LOCATORS object (every element, named once), and the steps
-                           only refer to them - so a changed input or a changed page is one edit at the top.
-  --page-objects           The same two objects, plus a page object built from them, in pages/<Name>Page.ts; the test uses those.
-  --data                   Make every typed literal a column of <name>.data.csv and run one test per row.
-  --name <text>            Base name for the test title, page object and data file. Default: the recording's file name.
-  --strict                 Exit with an error if anything was kept as plain Playwright (TODO) or removed.
+  --inline                 Accepted for compatibility; feature output always writes values in the scenarios
+                           (there is no CONSTANTS / LOCATORS block in Gherkin).
+  --page-objects           Also write the page object built from the recording's CONSTANTS and LOCATORS objects,
+                           in pages/<Name>Page.ts next to the feature, for the project's step definitions to
+                           resolve elements through. The scenarios themselves are the same either way: in BDD
+                           the page-object indirection lives in the step layer, not in the scenario text.
+  --data                   Make every typed literal a column of the scenario's Examples table and run the
+                           scenario once per row (a Scenario Outline). The recorded row is also written to
+                           <name>.data.csv next to the feature, as before.
+  --name <text>            Base name for the feature title, page object and data file. Default: the recording's file name.
+  --strict                 Exit with an error if anything was kept as a TODO comment or removed.
   -h, --help
 `;
 
@@ -125,8 +136,9 @@ function main(): void {
   const files = inputs(opts.input);
   let anyWarning = false;
   for (const file of files) {
-    const outDir = opts.out.endsWith('.ts') ? path.dirname(opts.out) : opts.out || path.join('tests', 'generated');
-    const specPath = opts.out.endsWith('.ts') && files.length === 1 ? opts.out : path.join(outDir, `${file.base}.spec.ts`);
+    if (opts.out.endsWith('.ts')) throw new Error('--out now names a .feature file or a folder: the converter writes Gherkin features, not specs');
+    const outDir = opts.out.endsWith('.feature') ? path.dirname(opts.out) : opts.out || 'features';
+    const featurePath = opts.out.endsWith('.feature') && files.length === 1 ? opts.out : path.join(outDir, `${file.base}.feature`);
     const result = convertCodegen(file.text, {
       source: file.label,
       testImport: opts.testImport,
@@ -140,31 +152,31 @@ function main(): void {
       baseName: opts.name ?? file.base,
     });
     if (opts.stdout) {
-      process.stdout.write(result.spec);
-      if (result.pageObject) process.stdout.write(`\n// ---- ${result.pageObject.fileName} ----\n${result.pageObject.code}`);
-      if (result.data) process.stdout.write(`\n// ---- ${result.data.fileName} ----\n${result.data.csv}`);
+      process.stdout.write(result.feature);
+      if (result.pageObject) process.stdout.write(`\n# ---- ${result.pageObject.fileName} ----\n${result.pageObject.code}`);
+      if (result.data) process.stdout.write(`\n# ---- ${result.data.fileName} ----\n${result.data.csv}`);
     } else {
-      write(specPath, result.spec);
-      process.stderr.write(`wrote ${specPath}  (${result.tests} test${result.tests === 1 ? '' : 's'})\n`);
+      write(featurePath, result.feature);
+      process.stderr.write(`wrote ${featurePath}  (${result.tests} scenario${result.tests === 1 ? '' : 's'})\n`);
       if (result.pageObject) {
-        const pagePath = path.join(path.dirname(specPath), 'pages', result.pageObject.fileName);
+        const pagePath = path.join(path.dirname(featurePath), 'pages', result.pageObject.fileName);
         write(pagePath, result.pageObject.code);
         process.stderr.write(`wrote ${pagePath}\n`);
       }
       if (result.data) {
-        const dataPath = path.join(path.dirname(specPath), result.data.fileName);
+        const dataPath = path.join(path.dirname(featurePath), result.data.fileName);
         write(dataPath, result.data.csv);
-        process.stderr.write(`wrote ${dataPath}  (the recorded values are row 1: add rows to run more tests)\n`);
+        process.stderr.write(`wrote ${dataPath}  (the recorded values are the feature's Examples row: add rows there to run more scenarios)\n`);
       }
     }
     for (const warning of result.warnings) process.stderr.write(`  note: ${warning}\n`);
-    if (result.todos > 0) process.stderr.write(`  ${result.todos} statement(s) kept as plain Playwright, marked TODO(converter)\n`);
+    if (result.todos > 0) process.stderr.write(`  ${result.todos} statement(s) kept as TODO comments in the feature, marked TODO(converter)\n`);
     if (result.envVars.length > 0) process.stderr.write(`  set these environment variables: ${result.envVars.join(', ')}\n`);
     if (!opts.keepHost && result.origins.length > 0) process.stderr.write(`  BASE_URL should be ${result.origins[0]}\n`);
     if (result.warnings.length > 0 || result.todos > 0) anyWarning = true;
   }
   if (opts.strict && anyWarning) {
-    process.stderr.write('--strict: something was kept as plain Playwright or removed (see above)\n');
+    process.stderr.write('--strict: something was kept as a TODO comment or removed (see above)\n');
     process.exit(1);
   }
 }

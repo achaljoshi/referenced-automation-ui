@@ -107,33 +107,9 @@ build:
       - dist/
     expire_in: 1 hour
 
-# One leg per browser. `--project=$BROWSER` runs only that browser's project: the `bdd` project that createPlaywrightConfig
-# appends has no browser of its own, so it must not run in a leg that installed a different one - the Gherkin features run
-# once, in the `bdd` job below (that includes the accessibility scenarios, tagged @a11y). tests/accessibility.spec.ts, the plain
-# negative control (also @a11y), runs once, in the `accessibility` job.
-test:
-  stage: test
-  needs: ["build"]
-  parallel:
-    matrix:
-      - BROWSER: [chromium, firefox, webkit]
-  script:
-    - npm ci
-    - npx playwright install "$BROWSER"
-    - npm run build
-    - HEADLESS=true npx playwright test --project="$BROWSER" --grep-invert @a11y
-  artifacts:
-    when: always
-    paths:
-      - test-results/
-      - playwright-report/
-      - allure-results/
-      - logs/
-    reports:
-      junit: test-results/junit.xml
-    expire_in: 30 days
-
-# The Gherkin features, once, in Chromium (`bddgen` turns them into tests first).
+# This repo is BDD-only: every test is a Gherkin scenario in the single `bdd` project (playwright.config.ts has no
+# plain-spec browser projects), so there is one test job - no per-browser matrix legs. It includes the accessibility
+# scenarios and the accessibility negative control, all tagged @a11y.
 bdd:
   stage: test
   needs: ["build"]
@@ -142,7 +118,7 @@ bdd:
   script:
     - npm ci
     - npx playwright install chromium
-    - HEADLESS=true npm run test:bdd
+    - HEADLESS=true npm test
   artifacts:
     when: always
     paths:
@@ -152,21 +128,6 @@ bdd:
       - logs/
     reports:
       junit: test-results/junit.xml
-    expire_in: 30 days
-
-accessibility:
-  stage: test
-  needs: ["build"]
-  script:
-    - npm ci
-    - npx playwright install chromium
-    - npm run build
-    - HEADLESS=true npx playwright test --project=chromium --grep @a11y
-  artifacts:
-    when: always
-    paths:
-      - test-results/
-      - allure-results/
     expire_in: 30 days
 
 # ---- Security gates: dependency audit + secret scan ----
@@ -189,6 +150,8 @@ security:
 #
 # The automated part of the audit (docs/governance/AUDIT.md in referenced-automation-utils): waits, skips, assertions,
 # traceability, dependencies, governance files, pipeline and documentation consistency. The report is the job's artifact.
+# --fail-on high makes the job exit non-zero on any high (or critical) finding, so the audit is a gate, not just a
+# report (allow_failure stays true until the job has run green on your GitLab - then set it to false to enforce it).
 # Set AUDIT_RUN_GATES=1 on the pipeline to also run lint, typecheck, test and security inside this job (slow).
 audit:
   stage: report
@@ -197,7 +160,7 @@ audit:
   allow_failure: true
   script:
     - npm ci
-    - npx automation-framework-audit --out audit-reports ${AUDIT_RUN_GATES:+--run}
+    - npx automation-framework-audit --out audit-reports --fail-on high ${AUDIT_RUN_GATES:+--run}
   artifacts:
     when: always
     paths:
@@ -209,7 +172,7 @@ pages:
   # Reuses the same image as every other job (rather than node:20-slim) -
   # anything not mirrored into Artifactory fails to pull on this network,
   # and this image already has Node.js, so there's no need for a second one.
-  needs: ["test", "bdd", "accessibility"]
+  needs: ["bdd"]
   script:
     - npm install -g allure-commandline --silent
     - allure generate allure-results --clean -o public
