@@ -27,10 +27,20 @@ export default createPlaywrightConfig({
     // Replace the factory's browser projects with the single bdd project: the
     // scenarios drive a real browser, on desktop Chromium - the same `use`
     // the bdd project inherited from the factory's chromium project before.
-    projects: [{ name: 'bdd', testDir: bddTestDir, use: { ...devices['Desktop Chrome'] } }],
-    // Visual baselines live in one folder per feature, with no browser/OS suffix in the name: the suite's
-    // screenshots are solid colours (identical everywhere). For pages with text, remove this override so each
-    // browser/OS keeps its own baseline - or generate them in the CI container and commit those.
-    snapshotPathTemplate: '{testDir}/__screenshots__/{testFilePath}/{arg}{ext}',
+    projects: [
+      {
+        name: 'bdd',
+        testDir: bddTestDir,
+        use: { ...devices['Desktop Chrome'] },
+        // Visual baselines are COMMITTED under tests/__screenshots__/visualAndPerformance.spec.ts/ (the folder
+        // the pre-BDD spec used), so the bdd project resolves snapshots there - NOT under .features-gen/, which
+        // is git-ignored generated output: the default per-test-file location there made a fresh clone fail
+        // every visual comparison until someone copied the baselines in by hand (Phase 4 fix; the baseline PNGs
+        // themselves are unchanged). The name carries no browser/OS suffix: the suite's screenshots are solid
+        // colours (identical everywhere). For pages with text, give each feature's baselines their own committed
+        // folder here so each browser/OS can keep its own - or generate them in the CI container and commit those.
+        snapshotPathTemplate: '{testDir}/../tests/__screenshots__/visualAndPerformance.spec.ts/{arg}{ext}',
+      },
+    ],
   },
 });
