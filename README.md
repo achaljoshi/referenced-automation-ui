@@ -231,7 +231,7 @@ registerDataSteps({ Given, Then });             // variables, random data, dates
 registerUiSteps({ Given, When, Then });         // open, click, fill, select, check, tabs, dialogs, downloads, assertions ...
 ```
 
-Elements are found the way a user finds them - `the button "Save"`, `the field "Country"`, `"Welcome back"` - never by CSS, and every step waits through Playwright's auto-waiting: there is no "I wait N seconds" step on purpose. Every string goes through `{{placeholders}}`. `npm test` runs `bddgen && playwright test`; `npm run test:bdd` only the features; `--grep @smoke` filters. `registerDataSteps` is also in the API package - register it once when features use both.
+Elements are found the way a user finds them - `the button "Save"`, `the field "Country"`, `"Welcome back"` - never by CSS, and every step waits through Playwright's auto-waiting: there is no "I wait N seconds" step on purpose. Every string goes through `{{placeholders}}`. `npm test` runs `bddgen && playwright test`; `npm run test:smoke` and `npm run test:regression` run the scenarios with that tag. `registerDataSteps` is also in the API package - register it once when features use both.
 
 ## Record, then convert (`ui-codegen-to-playwright`)
 

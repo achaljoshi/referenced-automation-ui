@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed (audit 2026-12-26)
+- **Dependencies with known vulnerabilities**: `cross-spawn` (critical), `domutils` (through `mailparser`), `unzipper` and `body-parser` are at fixed versions; `npm run security` no longer blocks on them.
+- `engines` says Node 20 or newer: Playwright 1.64 and playwright-bdd already need it, so Node 18 never worked.
+- **`setup --local` reused outdated packages**: a package in `../shared-packages` was taken when its version matched, although the code had changed. It is now rebuilt unless it was built from the source the sibling checkout has (`scripts/package-source.js`).
+- Negative tests that accepted any error now check which error it is.
+
 ### Changed
 - **Behaviours are Gherkin scenarios.** The plain specs that exercised product behaviour are now scenarios in `features/` (run by the `bdd` project): `demo.spec.ts` and `apiIntegration.spec.ts` are gone (login, dashboard controls, an embedded frame, mock server and browser-answered calls: `login`, `dashboard` and the new `api-integration` features); the login-form and dashboard-section accessibility scans, accepting / dismissing dialogs, a failing dependency and going offline, a second tab and closing the others, the tablet window and a fixed clock moved out of `accessibility`, `dialogs`, `network`, `tabsAndEvaluate` and `browserState` into the new `dialogs`, `network`, `tabs` and `browser-state` features. New steps are in `features/steps/steps.ts` and `features/steps/backend.ts`; servers and pages in `features/steps/fixtures.ts` and `features/support/demoPages.ts`. Tests of the framework itself (library functions, drift guards, the step vocabulary, negative controls) stay plain specs; the README lists which and why. `npm run test:smoke` / `test:regression` run `bddgen` first, so they select the scenarios on a fresh checkout; the `@smoke` / `@regression` / `@a11y` tags are carried over. The behaviours now run once in Chromium (the `bdd` job) rather than in each browser leg.
 - The fixture page's drop result and file name, and the sample app's status, are `role="status"` with a name, so scenarios read them exactly the way a user finds them.

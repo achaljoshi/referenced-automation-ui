@@ -248,9 +248,9 @@ Then('a closed page throws instead of answering false', async ({ uiScenario }) =
   const page = await uiScenario.page.context().newPage();
   await page.setContent('<b>one</b>');
   await page.close();
-  await expect(actions.isVisible(page.locator('b'), { timeout: 300 })).rejects.toThrow();
-  await expect(actions.count(page.locator('b'), { timeout: 300 })).rejects.toThrow();
-  await expect(actions.allText(page.locator('b'), { timeout: 300 })).rejects.toThrow();
+  await expect(actions.isVisible(page.locator('b'), { timeout: 300 })).rejects.toThrow(/toBeVisible/);
+  await expect(actions.count(page.locator('b'), { timeout: 300 })).rejects.toThrow(/toBeAttached/);
+  await expect(actions.allText(page.locator('b'), { timeout: 300 })).rejects.toThrow(/toBeAttached/);
 });
 
 Then('an invalid selector throws instead of answering false', async ({ uiScenario }) => {
